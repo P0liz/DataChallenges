@@ -1,0 +1,286 @@
+---
+title: "European natural gas pipeline network"
+output: html_document
+editor_options: 
+  chunk_output_type: inline
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(cache=FALSE, echo = TRUE, eval = TRUE, message=FALSE, warning = FALSE, fig.align='center')
+```
+
+
+We work on the European natural gas pipeline network. Data comes from the website of the [International Energy Agency](https://www.iea.org). The network is depicted here: [European natural gas pipeline network](iea.png). The nodes of the gas network are countries and the edges are undirected pipes weighted with cumulative gas flow.  
+
+## Dataset
+
+XML encoding of the gas network: [gas.xml](gas.xml)   
+
+
+## Data challenges
+
+1. On the gas network, compute and compare Katz centrality and power. 
+2. In particular, identify powerful contries that are not central and central countries that are not powerful. 
+3. Moreover, plot the network with node size proportional to power and centrality and edge width proportional to gas flow. 
+
+### Setup
+```{r}
+library(igraph)
+library(tidyverse)
+library(lpSolve)
+
+set.seed(2026)
+data_path <- if (dir.exists("Gas")) "Gas/" else "./"
+g <- read_graph(paste0(data_path, "gas.xml"), format = "graphml")
+```
+
+```{r fig.width=12, fig.height=10}
+coords <- layout_in_circle(g)
+plot(
+  g, layout = coords,
+  vertex.label = V(g)$name,
+  vertex.label.cex = 0.6,
+  vertex.size = 10
+)
+```
+
+
+### 1. Katz Centrality and Power
+
+Both measures are computed on the **weighted** adjacency matrix $A$, where edge weights represent cumulative gas flows (`E(g)$weight`).
+
+```{r}
+# Weighted adjacency matrix
+A <- as_adjacency_matrix(g, attr = "weight")
+
+# Katz centrality: alpha < 1 / spectral radius of A
+eig <- eigen(A)$values
+r <- max(abs(eig))
+alpha <- 0.85 / r
+katz <- alpha_centrality(g, alpha = alpha, exo = 1)
+```
+
+Before computing power, via the iterative process, we check whether the network is regularizable.
+
+```{r}
+# Create incidence matrix for a graph
+make_incidence = function(g) {
+  n = vcount(g)
+  m = ecount(g)
+  # get edges as a matrix of vertex indices
+  E = ends(g, E(g), names = FALSE)
+  B = matrix(0, nrow = n, ncol = m)
+  # build incidence matrix
+  for (i in 1:m) {
+    B[E[i,1], i] = 1
+    B[E[i,2], i] = 1
+  }  
+  return(B)
+}
+
+# See if a graph is regularizable and in that case give the regularization solution
+regularify = function (g) {
+  n = vcount(g)
+  m = ecount(g)
+  B = make_incidence(g)
+  # objective function
+  obj = rep(0, m + 1)
+  # constraint matrix
+  con = cbind(B, rep(-1, n))
+  # direction of constraints
+  dir = rep("=", n)
+  # right hand side terms
+  rhs = -degree(g)
+  # solve the LP problem
+  sol = lp("max", obj, con, dir, rhs)
+  # get solution
+  if (sol$status == 0) {
+    s = sol$solution
+    # weights
+    w = s[1:m] + 1
+    # weighted degree
+    d = s[m+1]
+  }
+  # return the solution
+  if (sol$status == 0) {
+    return(list(weights = w, degree = d)) 
+  }
+  else {
+    return(NULL)   
+  }
+}
+# Compute power measures
+power = function(A, t) {
+  n = dim(A)[1]
+  # x_2k
+  x0 = rep(0, n)
+  # x_2k+1
+  x1 = rep(1, n)
+  # x_2k+2
+  x2 = rep(1, n)
+  diff = 1
+  eps = 1 / 10^t
+  iter = 0
+  while (diff > eps) {
+    x0 = x1
+    x1 = x2
+    x2 = (1 / x2) %*% A
+    diff = sum(abs(x2 - x0))
+    iter = iter + 1
+  }
+  # it holds now: alpha x2 = (1/x2) A
+  alpha = ((1 / x2) %*% A[, 1]) / x2[1]
+  # hence sqrt(alpha) * x2 = (1/(sqrt(alpha) * x2)) A
+  x2 = sqrt(alpha) %*% x2
+  return(list(vector = as.vector(x2), iter = iter))
+}
+
+# Check regularizability (NULL means not regularizable)
+regularify(g)
+
+# Diagonal perturbation with eps smaller than min(E(g)$weight) = 0.11
+eps <- 0.01
+AI <- A + diag(eps, vcount(g))
+pow_res <- power(AI, 6)
+pow <- pow_res$vector
+pow_res$iter
+```
+
+Because `regularify(g)` returns `NULL`, the gas pipeline network is not regularizable (due to degree-1 leaf countries connected to higher-degree hubs). 
+Applying a small diagonal perturbation ($\epsilon = 0.01$, smaller than the minimum pipe flow of `0.11`) makes the matrix regularizable and allows the iterative power algorithm to converge.
+
+```{r}
+metrics <- tibble(
+  country    = V(g)$name,
+  short_name = V(g)$short_name,
+  katz       = as.numeric(katz),
+  power      = as.numeric(pow)
+) |>
+  mutate(
+    rank_katz  = rank(-katz),
+    rank_power = rank(-power)
+  )
+
+# Pearson correlation between Katz centrality and Power
+cor(metrics$katz, metrics$power, method = "pearson")
+
+# Top 5 by Katz centrality
+metrics |> 
+  arrange(rank_katz) |> 
+  select(country, katz, power, rank_katz, rank_power) |> 
+  head(5)
+
+# Top 5 by Power
+metrics |> 
+  arrange(rank_power) |> 
+  select(country, katz, power, rank_katz, rank_power) |> 
+  head(5)
+```
+
+
+### 2. Powerful vs. Central Countries
+
+To identify countries that are **powerful but not central** and **central but not powerful**, 
+we classify each country against the **mean** Katz centrality and **mean** Power (using the mean rather than the median because both distributions are strongly right-skewed) and report the resulting quadrants.
+
+```{r fig.width=10, fig.height=7}
+mean_katz <- mean(metrics$katz)
+mean_power <- mean(metrics$power)
+
+metrics <- metrics |>
+  mutate(
+    category = case_when(
+      power >= mean_power & katz >= mean_katz ~ "Powerful & Central",
+      power >= mean_power & katz <  mean_katz ~ "Powerful, not Central",
+      power <  mean_power & katz >= mean_katz ~ "Central, not Powerful",
+      TRUE                                    ~ "Low Power & Centrality"
+    )
+  )
+
+ggplot(metrics, aes(x = katz, y = power, color = category)) +
+  geom_vline(xintercept = mean_katz, linetype = "dashed", color = "gray50") +
+  geom_hline(yintercept = mean_power, linetype = "dashed", color = "gray50") +
+  geom_point(size = 3, alpha = 0.85) +
+  geom_text(aes(label = country), size = 3, vjust = -0.6, check_overlap = TRUE, show.legend = FALSE) +
+  scale_color_manual(values = c(
+    "Powerful & Central"     = "#2b8cbe",
+    "Powerful, not Central"  = "#e34a33",
+    "Central, not Powerful"  = "#31a354",
+    "Low Power & Centrality" = "gray60"
+  )) +
+  labs(
+    title = "Katz Centrality vs. Power in the European Gas Network",
+    subtitle = "Dashed lines mark mean Katz centrality and mean Power",
+    x = "Katz Centrality",
+    y = "Power",
+    color = "Quadrant"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Powerful countries that are not central (matches the red quadrant)
+powerful_not_central <- metrics |>
+  filter(category == "Powerful, not Central") |>
+  arrange(desc(power))
+
+powerful_not_central
+
+# Central countries that are not powerful (matches the green quadrant)
+central_not_powerful <- metrics |>
+  filter(category == "Central, not Powerful") |>
+  arrange(desc(katz))
+
+central_not_powerful
+```
+
+In this negative exchange network:
+
+- **Powerful but not central** countries (e.g., **Turkey**, **Spain**, **Italy**, **Romania**, **Latvia**) gain high power because they are connected to multiple weak or leaf neighbors that have few or no alternative partners (such as Iran and Georgia for Turkey, Portugal and Morocco for Spain, Libya for Italy, Moldova for Romania), even though they sit away from the main Central European core.
+- **Central but not powerful** countries (e.g., **Czech Republic**, **Netherlands**, **Austria**, **Norway**) sit in or feed directly into the high-flow Central European core and are tied to major hubs (such as Germany and Slovak Republic). This gives them high Katz centrality, but being connected to strong, well-connected hubs reduces their bargaining power.
+
+
+### 3. Network Plots
+
+Below we plot the network twice using the circular layout, with **node size proportional to Katz centrality / Power** and **edge width proportional to cumulative gas flow**.
+
+```{r fig.width=12, fig.height=10}
+# Scale edge widths proportionally to gas flow
+edge_w <- 0.5 + 7 * (E(g)$weight / max(E(g)$weight))
+
+# Plot 1: Node size proportional to Katz centrality
+katz_size <- 3 + 18 * (metrics$katz / max(metrics$katz))
+
+plot(
+  g,
+  layout = coords,
+  vertex.size = katz_size,
+  vertex.color = "steelblue",
+  vertex.frame.color = "white",
+  vertex.label = V(g)$name,
+  vertex.label.cex = 0.65,
+  vertex.label.color = "black",
+  edge.width = edge_w,
+  edge.color = adjustcolor("gray40", alpha.f = 0.6),
+  main = "European Gas Network: Node Size Proportional to Katz Centrality"
+)
+```
+
+```{r fig.width=12, fig.height=10}
+# Plot 2: Node size proportional to Power
+power_size <- 3 + 18 * (metrics$power / max(metrics$power))
+
+plot(
+  g,
+  layout = coords,
+  vertex.size = power_size,
+  vertex.color = "tomato",
+  vertex.frame.color = "white",
+  vertex.label = V(g)$name,
+  vertex.label.cex = 0.65,
+  vertex.label.color = "black",
+  edge.width = edge_w,
+  edge.color = adjustcolor("gray40", alpha.f = 0.6),
+  main = "European Gas Network: Node Size Proportional to Power"
+)
+```
