@@ -384,8 +384,10 @@ package</li>
 <pre class="r"><code>library(igraph)
 library(corrplot)
 library(tidyverse)
-nodes &lt;- read.csv(&quot;dolphin_nodes.csv&quot;)
-edges &lt;- read.csv(&quot;dolphin_edges.csv&quot;)
+# File path compatible with both knitr render and interactive session
+data_path &lt;- if (dir.exists(&quot;Dolphins&quot;)) &quot;Dolphins/&quot; else &quot;./&quot;
+nodes &lt;- read.csv(paste0(data_path,&quot;dolphin_nodes.csv&quot;))
+edges &lt;- read.csv(paste0(data_path,&quot;dolphin_edges.csv&quot;))
 set.seed(2026)</code></pre>
 <pre class="r"><code># Adding identifier (row number)
 nodes &lt;- nodes |&gt;

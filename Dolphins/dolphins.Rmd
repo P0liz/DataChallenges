@@ -26,8 +26,10 @@ David Lusseau, a researcher at the University of Aberdeen, observed the group of
 library(igraph)
 library(corrplot)
 library(tidyverse)
-nodes <- read.csv("dolphin_nodes.csv")
-edges <- read.csv("dolphin_edges.csv")
+# File path compatible with both knitr render and interactive session
+data_path <- if (dir.exists("Dolphins")) "Dolphins/" else "./"
+nodes <- read.csv(paste0(data_path,"dolphin_nodes.csv"))
+edges <- read.csv(paste0(data_path,"dolphin_edges.csv"))
 set.seed(2026)
 ```
 
