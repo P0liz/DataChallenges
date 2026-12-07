@@ -1,0 +1,182 @@
+---
+title: "A dolphin social network"
+output: html_document
+editor_options: 
+  chunk_output_type: inline
+---
+```{r setup, include=FALSE}
+# cache results
+knitr::opts_chunk$set(cache=FALSE, echo = TRUE, eval = TRUE, message=FALSE, warning = FALSE, fig.align='center')
+```
+
+David Lusseau, a researcher at the University of Aberdeen, observed the group of dolphins of Doubtful Sound. Every time a school of dolphins was encountered in the fjord between 1995 and 2001, each adult member of the school was photographed and identified from natural markings on the dorsal fin. This information was utilised to determine how often two individuals were seen together. Read the [full story](https://medium.com/@cento_otto/a-social-network-of-dolphins-c073f3b8502d).
+
+## Dataset
+* A [CSV](dolphin_nodes.csv) with ids, names and sex of dolphins
+* A [CSV](dolphin_edges.csv) with ties among dolphins
+
+## Data challenges
+1. Are tied dolphins friends or lovers? 
+2. Compute degree, closeness, betweenness and PageRank on the network. Are female dolphins performing better than male ones on these metrics?
+3. Study the correlation among the four centrality measures and visualize it with the [corrplot](https://cran.r-project.org/web/packages/corrplot/vignettes/corrplot-intro.html) package
+
+
+### Setup
+```{r}
+library(igraph)
+library(corrplot)
+library(tidyverse)
+nodes <- read.csv("dolphin_nodes.csv")
+edges <- read.csv("dolphin_edges.csv")
+set.seed(2026)
+```
+
+```{r}
+# Adding identifier (row number)
+nodes <- nodes |>
+  mutate(id = row_number()) |>
+  select(id, name, sex)
+
+g <- graph_from_data_frame(d = edges, vertices = nodes, directed = FALSE)
+coords = layout_with_fr(g)
+
+# Assigning color to nodes, based on sex
+V(g)$color <- case_when(
+  V(g)$sex == "M" ~ "steelblue",
+  V(g)$sex == "F" ~ "tomato",
+  TRUE ~ "gray"
+)
+```
+
+```{r fig.width=12, fig.height=10}
+plot(
+  g, layout=coords,
+  vertex.label = V(g)$name,
+  vertex.label.cex = 0.6,
+  vertex.size = 8
+)
+legend(
+  "bottomleft",
+  legend = c("Male (M)", "Female (F)", "Unknown (U)"),
+  col = c("steelblue", "tomato", "gray"),
+  pch = 19
+)
+```
+
+
+### Friends or Lovers?
+To answer this question we are going to look at the relationships of the dolphins between same or different sexes
+```{r}
+relations <- edges |>
+  left_join(nodes, by = c("x" = "id")) |>
+  left_join(nodes, by = c("y" = "id")) |>
+  filter(sex.x != "U", sex.y != "U")
+
+table(relations$sex.x, relations$sex.y)
+```
+
+The table clearly shows that most dolphins are related to others of the same sex, with 46 female friendships and 58 male ones, 
+that are much higher than the 44 total opposite sex relations. So we can say that dolphins are mainly friends.
+
+
+### Metrics
+```{r}
+# Just adding the columns since nodes and g have vertices in the same order
+metrics <- nodes |>
+  mutate(
+    degree      = degree(g),
+    closeness   = closeness(g),
+    betweenness = betweenness(g),
+    pagerank    = page_rank(g)$vector
+  )
+
+medians <- metrics |>
+  filter(sex != "U") |>
+  group_by(sex) |>
+  summarise(
+    degree      = median(degree),
+    closeness   = median(closeness),
+    betweenness = median(betweenness),
+    pagerank    = median(pagerank)
+  )
+medians
+
+metrics |>
+  filter(sex != "U") |>  # No need to analize unknown
+  pivot_longer(
+    cols = c(degree, closeness, betweenness, pagerank),
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  # Create graph and setting sex as main var
+  ggplot(aes(x = sex, y = value, fill = sex)) +
+  geom_boxplot() +
+  # Create grid of graphs, for each metric, comparing sexs
+  facet_wrap(~ metric, scales = "free_y") +
+  scale_fill_manual(values = c("F" = "tomato", "M" = "steelblue")) +
+  labs(
+    title = "Centrality metrics: Male vs Female dolphins",
+    x = "Sex",
+    y = "Value"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+```{r fig.width=12, fig.height=10}
+plot_metric <- function(values, title, digits) {
+  plot(
+    g,
+    layout = coords,
+    vertex.size = scales::rescale(values, to = c(4, 16)),
+    vertex.label = round(values, digits),
+    vertex.label.cex = 0.55,
+    vertex.label.color = "black",
+    main = title
+  )
+}
+
+par(mfrow = c(2, 2), mar = c(1, 1, 2, 1))
+plot_metric(metrics$degree,      "Degree",      digits = 0)
+plot_metric(metrics$closeness,   "Closeness",   digits = 4)
+plot_metric(metrics$betweenness, "Betweenness", digits = 0)
+plot_metric(metrics$pagerank,    "PageRank",    digits = 3)
+par(mfrow = c(1, 1))
+```
+
+From the boxplots, **female dolphins perform slightly better than males across all four centrality metrics**, 
+showing higher medians for degree (median 6 vs 5), closeness (0.0054 vs 0.0051), betweenness (42.5 vs 38.2), and PageRank (0.0166 vs 0.0161). 
+Closeness and Degree show the most noticeable upward shift for females, and betweenness highlights a few key female bridge nodes with very high values. 
+However, the distributions overlap considerably across all four measures, indicating that the advantage of females is modest rather than strongly separated.
+
+
+### Correlation
+```{r}
+# Correlation matrix
+cor_matrix <- metrics |>
+  select(degree, closeness, betweenness, pagerank) |>
+  cor()
+
+corrplot.mixed(
+  cor_matrix,
+  lower = "number",
+  upper = "ellipse",
+  order = "hclust",
+  col.lim = c(0, 1),
+  upper.col = COL1("Blues"),
+  lower.col = COL1("Blues"),
+  tl.col = "black",
+  tl.pos = "lt"
+)
+```
+
+All four centrality measures are **positively correlated** (with Pearson coefficients between 0.59 and 0.98):
+
+* **Degree and PageRank** are nearly perfectly correlated (**r = 0.98**), as expected in an undirected network where a node's PageRank scales closely with its number of connections.
+* **Closeness** correlates moderately to strongly with degree (**0.71**), betweenness (**0.67**), and PageRank (**0.62**).
+* **Betweenness** shows the weakest correlation with degree (**0.59**) and PageRank (**0.60**), since dolphins acting as bridges between groups do not necessarily have the highest number of direct connections (degree).
+
+
+
+
+
