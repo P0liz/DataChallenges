@@ -1,0 +1,192 @@
+---
+title: "Madrid train bombing network"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(cache = FALSE, echo = TRUE, eval = TRUE, message = FALSE, warning = FALSE, fig.align = "center")
+```
+Jose A. Rodriguez of the University of Barcelona created a network of the individuals involved in the bombing of commuter trains in Madrid on March 11, 2004. Rodriguez used press accounts in the two major Spanish daily newspapers (El Pais and El Mundo) to reconstruct the terrorist network. The names included were of those people suspected of having participated and their relatives. Rodriguez specified 4 kinds of ties linking the individuals involved:
+
++ Trust-friendship (contact, kinship, links in the telephone center).
++ Ties to Al Qaeda and to Osama Bin Laden.
++ Co-participation in training camps or wars.
++ Co-participation in previous terrorist attacks (Sept 11, Casablanca).
+
+These four were added together providing a strength of connection index that ranges from 1 to 4.
+
+## Dataset
+* A [CSV](nodes.csv) with names of terrorists
+* A [CSV](ties.csv) with connections and strength of connection among terrorists
+
+
+## Data challenges
+1. Use similarity among pairs of terrorists to detect the most similar and most dissimilar individuals 
+1. Use clustering and dissimilarity as distance to discover the terrorist cells and highlight the cells in the terrorist network using different colors
+
+
+### Setup
+```{r}
+library(igraph)
+set.seed(2027)
+
+data_path <- if (file.exists("nodes.csv")) "./" else "MadridCommunity/"
+nodes <- read.csv(paste0(data_path, "nodes.csv"))
+ties <- read.csv(paste0(data_path, "ties.csv"))
+
+g <- graph_from_data_frame(ties, directed = FALSE, vertices = nodes)
+V(g)$id <- nodes$id
+```
+
+```{r, fig.width=10, fig.height=8}
+coords_full <- layout_with_fr(g)
+plot(g,
+     layout = coords_full,
+     vertex.label = V(g)$id,
+     vertex.label.cex = 0.65,
+     vertex.label.color = "black",
+     vertex.size = 8,
+     edge.width = E(g)$weight,
+     main = "Madrid Train Bombing Network")
+
+cat("Isolated vertices (degree 0):", sum(degree(g) == 0), "\n")
+```
+
+
+### 1. Similarity Among Individuals (comparing Pearson and Cosine similarity)
+The full network has **6 isolated individuals** (degree 0). In the adjacency matrix $A$, an isolated node corresponds to an all-zero vector:
+ - For **Pearson similarity**, a zero vector has zero standard deviation, producing `NA` values.
+ - For **Cosine similarity**, a zero vector has Euclidean norm equal to 0, causing division by zero (`NaN`).
+
+Therefore, to compute pairwise similarity we remove the 6 isolated vertices and work on the **connected component** (`g_main`), using the weighted adjacency matrix.
+```{r}
+g_main <- delete_vertices(g, which(degree(g) == 0))
+coords <- coords_full[degree(g) > 0, ]
+A <- as_adjacency_matrix(g_main, attr = "weight", sparse = FALSE)
+
+# Pearson similarity
+S_pear <- cor(A)
+
+# Cosine similarity
+euclidean <- function(x) {sqrt(x %*% x)}
+d_norm <- apply(A, 2, euclidean)
+D_inv <- diag(1 / d_norm)
+S_cos <- D_inv %*% t(A) %*% A %*% D_inv
+rownames(S_cos) <- colnames(S_cos) <- rownames(A)
+
+# Extract unique pairs from the upper triangle
+idx <- which(upper.tri(S_pear), arr.ind = TRUE)
+pairs <- data.frame(
+  Person_1 = rownames(S_pear)[idx[, 1]],
+  Person_2 = colnames(S_pear)[idx[, 2]],
+  Pearson  = round(S_pear[idx], 4),
+  Cosine   = round(S_cos[idx], 4)
+)
+
+# Keep Pearson similarity for Challenge 2
+S <- S_pear
+```
+
+#### Most similar pairs
+```{r}
+most_similar_pear <- head(pairs[order(-pairs$Pearson), c("Person_1", "Person_2", "Pearson")], 5)
+most_similar_pear
+
+most_similar_cos <- head(pairs[order(-pairs$Cosine), c("Person_1", "Person_2", "Cosine")], 5)
+most_similar_cos
+```
+Both Pearson and Cosine similarity identify the **exact same top 5 most similar pairs** in the same order.
+
+#### Most dissimilar pairs
+```{r}
+most_dissimilar_pear <- head(pairs[order(pairs$Pearson), c("Person_1", "Person_2", "Pearson")], 5)
+most_dissimilar_pear
+
+most_dissimilar_cos <- head(pairs[order(pairs$Cosine), c("Person_1", "Person_2", "Cosine")], 5)
+most_dissimilar_cos
+
+cat("Pairs with Cosine similarity equal to 0:", sum(S_cos[idx] == 0), "out of", nrow(pairs), "\n")
+cat("Correlation between Pearson and Cosine similarity:", round(cor(S_pear[idx], S_cos[idx]), 4), "\n")
+```
+Although Pearson and Cosine similarity are strongly correlated overall ($r = 0.9773$) and agree on the most similar pairs, they differ sharply on **dissimilarity**.
+* **Cosine similarity** assigns `0` to **1,134 pairs** that share no common neighbors, so it cannot rank which pairs are the *most* dissimilar.
+* **Pearson similarity** separates those zero-overlap pairs into negative values, clearly identifying the most dissimilar pairs (high-degree individuals in separate parts of the network with no common neighbors). 
+For this reason, we use Pearson similarity for clustering in Challenge 2.
+
+
+### 2. Discovering Terrorist Cells via Clustering
+We convert Pearson similarity into a dissimilarity matrix $D = 1 - S$ and apply **hierarchical clustering** with average link.
+```{r}
+d <- as.dist(1 - S)
+cc <- hclust(d, method = "average")
+```
+
+Following the **dendrogram inspection method** and **modularity** evaluation, we examine the sequence of merge heights together with the weighted modularity across $k = 2, \dots, 10$ clusters.
+```{r choose-k, fig.width=10, fig.height=4.5}
+ks <- 2:10
+mod_values <- sapply(ks, function(k) {
+  cl <- cutree(cc, k = k)
+  modularity(g_main, cl, weights = E(g_main)$weight)
+})
+
+par(mfrow = c(1, 2))
+plot(cc$height,
+     type = "b",
+     pch = 19,
+     cex = 0.7,
+     xlab = "Merge step",
+     ylab = "Merge height",
+     main = "Dendrogram Merge Heights")
+
+plot(ks, mod_values,
+     type = "b",
+     pch = 19,
+     xlab = "Number of clusters (k)",
+     ylab = "Modularity (Q)",
+     main = "Modularity by Number of Clusters")
+abline(v = 5, lty = 2, col = "red")
+par(mfrow = c(1, 1))
+
+data.frame(k = ks, Modularity = round(mod_values, 4))
+```
+Modularity peaks at **$k = 5$** ($Q = 0.4045$), right before a noticeable jump in merge height. 
+
+
+```{r, fig.width=10, fig.height=5.5}
+# Dendrogram visualization
+clusters <- cutree(cc, k = 5)
+cell_colors <- c("#E41A1C", "#377EB8", "#4DAF4A", "#984EA3", "#FF7F00")
+
+plot(cc,
+     cex = 0.6,
+     xlab = "",
+     sub = "",
+     main = "Hierarchical Clustering Dendrogram (k = 5)")
+rect.hclust(cc, k = 5, border = cell_colors[unique(clusters[cc$order])])
+```
+
+```{r, fig.width=10, fig.height=8}
+# Clusters visualization
+plot(g_main,
+     layout = coords,
+     vertex.color = cell_colors[clusters],
+     vertex.label = V(g_main)$id,
+     vertex.label.cex = 0.65,
+     vertex.label.color = "black",
+     vertex.size = 10,
+     edge.width = E(g_main)$weight,
+     main = "Madrid Terrorist Cells (Hierarchical Clustering, k = 5)")
+
+legend("topleft",
+       legend = paste("Cell", 1:5, paste0("(n=", table(clusters), ")")),
+       col = cell_colors,
+       pch = 19,
+       pt.cex = 1.2,
+       bty = "n",
+       cex = 0.85)
+```
+
+The 5 cells correspond to distinct structural groups in the bombing network:
+* **Cell 1 (24 members)** and **Cell 2 (21 members)** form the two largest operational cores, showing many connections between them.
+* **Cell 3 (10 members)** defines a third mostly isolated group.
+* **Cell 4 (5 members)** and **Cell 5 (4 members)** represent smaller peripheral support groups.
