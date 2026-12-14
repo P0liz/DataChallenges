@@ -1,0 +1,195 @@
+---
+title: "Interdisciplinarity and autarchy in science"
+output:
+  html_document:
+    df_print: paged
+editor_options: 
+  chunk_output_type: inline
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(cache=FALSE, echo = TRUE, eval = TRUE, message=FALSE, warning = FALSE, fig.align='center')
+```
+
+You are given the flow matrix containing citations among academic papers in disciplines. Rows and colums maps to disciplines and an entry in position $i$ and $j$ of the matrix corresponds to the *absolute* flow of citations from discipline $i$ to discipline $j$. Source: [Quantifying the higher-order influence of scientific publications](https://link.springer.com/article/10.1007/s11192-020-03580-9).
+
+1. The [discipline names](disciplines.txt) and the [discipline sizes](size.txt)
+2. The [absolute flows](flows.txt) (one row per line)
+
+## Challanges
+1. What are the most self-citing disciplines? And the most cited ones?
+1. Normalize the flows by comparing observed and expected flows (see note below)
+1. Visualize the normalized flow network using one of the tests
+1. Discover the most interdisciplinary disciplines using Rao quadratic entropy
+
+The expected flow from node $i$ to node $j$ is $$\frac{out_i \cdot in_j}{n}$$ with $in_j$ the inflow of $j$, $out_i$ the outflow of $i$, and $n$ the total flow. Indeed $in_j / n$ is the probability of flowing to $j$, and hence $out_i \cdot in_j/n$ is the expected flow coming from $i$ and directed to $j$. 
+
+If $F$ is the flow matrix and $E$ is the expected flow matric, we can compare them in two ways:
+
+1. X-test: $$\frac{F - E}{\sqrt{E}}$$ 
+2. G-test: $$F * \log \frac{F}{E}$$
+
+### Setup
+```{r}
+library(igraph)
+library(ggraph)
+library(tidyverse)
+# File path compatible with both knitr render and interactive session
+data_path <- if (dir.exists("Flows")) "Flows/" else "./"
+set.seed(2026)
+```
+
+
+### Read dataset
+```{r read}
+# discipline names
+disc = scan(paste0(data_path, "disciplines.txt"), what = character(0), sep="\n")
+
+# number of disciplines
+ndisc = length(disc)
+
+# size of disciplines (number of papers)
+size_disc = scan(paste0(data_path, "size.txt"), what = numeric(0), sep="\n")
+
+# flow matrix: entry in position (i,j) are citations from i to j
+F = matrix(scan(paste0(data_path, "flows.txt"), what = numeric(0), sep=","), nrow = ndisc, ncol = ndisc, byrow = TRUE)
+```
+
+
+### Most self-citing and cited disciplines
+To identify the most **self-citing** disciplines, we compare each discipline's self-citations (`diag(F)`) against its total outgoing citations (`rowSums(F)`), which controls for discipline size. 
+```{r}
+stats <- tibble(
+  discipline = disc,
+  size = size_disc,
+  self_citations = diag(F),
+  self_citing_rate = diag(F) / rowSums(F),
+  total_cited = colSums(F),
+  cited_per_paper = colSums(F) / size_disc
+)
+
+# Most self-citing disciplines (by share of outgoing citations)
+most_self_citing <- stats |>
+  arrange(desc(self_citing_rate)) |>
+  select(discipline, self_citing_rate, self_citations)
+most_self_citing
+```
+
+**Mathematics** (78.1%), **Language and Linguistics** (77.0%), and **Astronomy and Astrophysics** (75.8%) have the highest self-citation rates. 
+
+To identify the **most cited** disciplines, we look at total incoming citations (`colSums(F)`) as well as incoming citations per paper (`colSums(F) / size_disc`).
+```{r}
+# Most cited disciplines (absolute incoming citations)
+most_cited <- stats |>
+  arrange(desc(total_cited)) |>
+  select(discipline, total_cited, cited_per_paper)
+
+most_cited
+
+# Most cited disciplines (normalized by discipline size)
+most_cited_per_paper <- stats |>
+  arrange(desc(cited_per_paper)) |>
+  select(discipline, cited_per_paper, total_cited)
+
+most_cited_per_paper
+```
+
+In absolute terms, the most cited disciplines are the largest ones: **Clinical Medicine**, **Physics and Materials Science**, and **Chemistry and Chemical Engineering**; 
+whereas normalizing by discipline size highlights **Basic Medical Sciences**, **Astronomy and Astrophysics**, and **Health Sciences** as the most heavily cited per paper.
+
+
+### Comparing observed and expected flows
+```{r}
+# Expected flow matrix
+E <- outer(rowSums(F), colSums(F)) / sum(F)
+
+# X-test
+X <- (F - E) / sqrt(E)
+
+# G-test
+G <- F * log(F / E)
+```
+
+```{r, fig.width=10, fig.height=9}
+rownames(G) <- colnames(G) <- disc
+
+# Signed log10 transform so both positive and negative deviations are legible
+# Using log scale since values on the diagonal are far more high
+G_df <- as.data.frame(as.table(G)) |>
+  rename(from = Var1, to = Var2, value = Freq) |>
+  mutate(signed_log = sign(value) * log10(1 + abs(value)))
+
+ggplot(G_df, aes(x = to, y = from, fill = signed_log)) +
+  geom_tile() +
+  scale_fill_gradient2(
+    low = "#2166ac", mid = "white", high = "#b2182b", midpoint = 0,
+    name = "sign(G) * log10(1 + |G|)"
+  ) +
+  labs(
+    title = "Normalized citation flows (G-test)",
+    x = "Cited discipline (to)",
+    y = "Citing discipline (from)"
+  ) +
+  theme_minimal(base_size = 8) +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    panel.grid = element_blank()
+  )
+```
+
+The heatmap highlights a strongly positive (red) diagonal: every discipline cites itself far more than other similar disciplines, 
+alongside clear positive off-diagonal blocks (such as life/medical sciences, physical/engineering sciences, and social sciences). 
+Most pairs of distant disciplines are negative (blue), meaning they cite each other less than expected given their sizes.
+
+
+### Normalized flow network (G-test)
+```{r, fig.width=10, fig.height=10}
+# Keep only stronger-than-expected flows and remove self-loops
+M <- G
+M[M <= 0] <- 0
+diag(M) <- 0
+rownames(M) <- colnames(M) <- disc
+
+g <- graph_from_adjacency_matrix(M, mode = "directed", weighted = TRUE, diag = FALSE)
+
+ggraph(g, layout = "fr", weights = log10(1 + E(g)$weight)) +
+  geom_edge_fan(
+    aes(edge_width = weight, edge_alpha = weight),
+    color = "gray30",
+    arrow = arrow(length = unit(2, "mm"), type = "closed"),
+    end_cap = circle(2.5, "mm")
+  ) +
+  scale_edge_width(range = c(0.2, 2.2), trans = "sqrt", guide = "none") +
+  scale_edge_alpha(range = c(0.05, 0.85), trans = "sqrt", guide = "none") +
+  geom_node_point(size = 3, color = "steelblue") +
+  geom_node_text(aes(label = name), repel = TRUE, size = 3) +
+  theme_graph() +
+  labs(title = "Normalized citation flow network (G > 0)")
+```
+
+
+### Interdisciplinarity via Rao quadratic entropy
+```{r}
+rao = function(p, D) {
+  x = diag(p) %*% D %*% diag(p)
+  return(sum(c(x)))
+}
+
+# Citation distribution p for each discipline (row-normalized F)
+P <- F / rowSums(F)
+
+# Dissimilarity matrix D based on cosine distance between discipline citation profiles
+norms <- sqrt(rowSums(F^2))
+cos_sim <- (F %*% t(F)) / outer(norms, norms)
+D <- 1 - cos_sim
+diag(D) <- 0
+
+# Compute Rao quadratic entropy for each discipline
+rao_scores <- tibble(
+  discipline = disc,
+  rao_entropy = sapply(seq_len(ndisc), function(i) rao(P[i, ], D))
+) |>
+  arrange(desc(rao_entropy))
+
+rao_scores
+```
