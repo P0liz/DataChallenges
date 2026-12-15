@@ -1,0 +1,190 @@
+---
+title: "Madrid train bombing network"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(cache = FALSE, echo = TRUE, eval = TRUE, message = FALSE, warning = FALSE, fig.align = "center")
+```
+Jose A. Rodriguez of the University of Barcelona created a network of the individuals involved in the bombing of commuter trains in Madrid on March 11, 2004. Rodriguez used press accounts in the two major Spanish daily newspapers (El Pais and El Mundo) to reconstruct the terrorist network. The names included were of those people suspected of having participated and their relatives. Rodriguez specified 4 kinds of ties linking the individuals involved:
+
++ Trust-friendship (contact, kinship, links in the telephone center).
++ Ties to Al Qaeda and to Osama Bin Laden.
++ Co-participation in training camps or wars.
++ Co-participation in previous terrorist attacks (Sept 11, Casablanca).
+
+These four were added together providing a strength of connection index that ranges from 1 to 4.
+
+## Dataset
+* A [CSV](names.csv) with names of terrorists
+* A [CSV](edges.csv) with connections and strength of connection among terrorists
+
+
+## Data challenges
+1. Use k-connected components to find the cohesive groups of terrorists. Highlight the cohesive groups in the graph
+2. Apply different node removal strategies to stress the resilience of the network
+
+
+### Setup
+```{r}
+library(igraph)
+library(tidyverse)
+set.seed(2026)
+
+data_path <- if (dir.exists("MadridPercolation")) "MadridPercolation/" else "./"
+nodes <- read.csv(paste0(data_path, "names.csv"))
+edges <- read.csv(paste0(data_path, "edges.csv"))
+nodes <- nodes |>
+  mutate(id = row_number()) |>
+  select(id, name)
+
+g <- graph_from_data_frame(edges, directed = FALSE, vertices = nodes)
+V(g)$id <- nodes$id
+```
+
+```{r, fig.width=10, fig.height=8}
+coords <- layout_with_fr(g)
+plot(g,
+    layout = coords,
+    vertex.color = "white",
+    vertex.label = NA,
+    vertex.size = 7,
+    edge.width = E(g)$weight,
+    main = "Madrid Train Bombing Network")
+
+cat("Isolated vertices (degree 0):", sum(degree(g) == 0), "\n")
+```
+
+
+### Cohesive groups of terrorists
+We compute the $k$-connected components (`cohesive_blocks`) to identify the nested hierarchy of cohesive subgroups in the network.
+```{r}
+b = cohesive_blocks(g)
+
+# print and plot hierarchy of all k-connected blocks
+print(b)
+plot_hierarchy(b)
+
+# nodes from blocks
+bn = blocks(b)
+
+# top 3 most cohesive blocks
+c = cohesion(b)
+top3 = order(c, decreasing = TRUE)[1:3]
+```
+
+```{r, fig.width=10, fig.height=8}
+# global view: color every node by its maximum cohesion level
+mc = max_cohesion(b)
+pal = colorRampPalette(c("white", "#FEE090", "#F46D43", "#A50026"))(max(mc) + 1)
+levels_k = sort(unique(mc))
+
+plot(g,
+    layout = coords,
+    vertex.color = pal[mc + 1],
+    vertex.size = 7,
+    vertex.label = NA,
+    edge.width = E(g)$weight,
+    main = "Maximum Cohesion (k-connectivity) per Node")
+
+legend("topright",
+    title = "Max cohesion (k)",
+    legend = paste0("k = ", levels_k),
+    pch = 21,
+    pt.bg = pal[levels_k + 1],
+    pt.cex = 1.4,
+    bty = "n",
+    cex = 0.85)
+```
+
+```{r, fig.width=10, fig.height=8}
+# top 3 most cohesive blocks overlaid on the original graph
+cols = c("#E41A1C", "#377EB8", "#4DAF4A")
+
+plot(g,
+    layout = coords,
+    mark.groups = bn[top3],
+    mark.col = adjustcolor(cols, alpha.f = 0.2),
+    mark.border = cols,
+    vertex.size = 7,
+    vertex.label = NA,
+    vertex.color = "white",
+    edge.width = E(g)$weight,
+    main = "Top 3 Cohesive Blocks on Original Network")
+
+legend("topright",
+    legend = paste0("Block ", top3, " (k = ", c[top3], ", n = ", sapply(bn[top3], length), ")"),
+    fill = adjustcolor(cols, alpha.f = 0.35),
+    border = cols,
+    bty = "n",
+    cex = 0.85)
+```
+We can spot **3 main cohesive groups** in the inner core of the network:
+**`B-13`** ($k = 10, n = 11$), **`B-14`** ($k = 10, n = 11$), and **`B-15`** ($k = 8, n = 10$), which partially overlap through a few key bridge individuals. 
+Overall, the max_cohesion plot highlights a clear core–periphery structure across the 15 nested blocks.
+
+
+### Stressing the network
+We try to remove nodes based on **random selection** and then on higher **degree centrality**, **pagerank**, **betweenness** and **closeness** to see if there are any differences.
+```{r}
+# percolation removes nodes from a graph and computes 
+# the size of the giant connected component
+# INPUT
+# g: graph to percolate
+# size: number of nodes to remove 
+# d: removal vector
+# OUTPUT
+# giant: a vector with sizes of giant components when nodes are removed
+percolate = function(g, size, d) {
+  
+  giant = vector()
+  
+  # initial size of giant component
+  c = components(g)
+  giant[1] = max(c$csize)
+  
+  # find vital nodes
+  names(d) = 1:length(d)
+  d = sort(d, decreasing=TRUE)
+  vital = as.integer(names(d[1:size]))
+  
+  # compoute size of giant component after incremental removal 
+  for (i in 1:size) {
+    c = components(delete_vertices(g, vital[1:i]))
+    giant[i+1] = max(c$csize)
+  }
+  
+  return(giant)
+  
+}
+```
+
+```{r}
+# resilience
+size = vcount(g)/2
+# random
+rand = percolate(g, size, d = sample(V(g), size))    
+# degree
+deg = percolate(g, size, d = degree(g))    
+# pagerank
+pr = percolate(g, size, d=page_rank(g)$vector)    
+# betweenness
+bet = percolate(g, size, d = betweenness(g))    
+# closeness
+clo = percolate(g, size, d = closeness(g))   
+
+plot(0:size, deg, type = "l", col=1, 
+     xlab="Number of removed nodes", 
+     ylab="Size of giant component")
+lines(0:size, pr, col=2)
+lines(0:size, bet, col=3)
+lines(0:size, clo, col=4)
+lines(0:size, rand, col=5)
+lines(0:size, rep(vcount(g)/2, size+1), lty=2)
+legend(x = "bottomleft", 
+       legend = c("deg", "pr", "btw", "clo", "rand"), lty = 1, col = 1:5)
+```
+As expected, targeted strategies such as **degree centrality**, **PageRank**, and **betweenness** disconnect the network much faster than **random** node removal. 
+**Degree** and **PageRank** bring the giant component below half of the network ($n/2 = 35$) with only **8 removals** (versus **20** for random removal), 
+while **betweenness** causes the sharpest fragmentation at higher removal counts by removing the bridges between cohesive groups. 
+This clear gap between targeted attacks and random failures reflects a hub-dominated structure, which is relatively resilient to random losses but vulnerable to the removal of central nodes.
